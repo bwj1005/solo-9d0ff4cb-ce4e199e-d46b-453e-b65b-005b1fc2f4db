@@ -1,0 +1,20 @@
+services:
+  etcd-replacement-assistant:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: etcd-replacement-assistant:1.0.0
+    container_name: etcd-replacement-assistant
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+    # 应用无外部依赖、不连 etcd；会话仅存内存。
+    # 如需保留审计日志到宿主机，可挂载日志目录（当前版本日志在 API 响应中）。
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3); sys.exit(0 if r.status == 200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 5

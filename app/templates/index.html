@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>etcd 成员换机助手 · 离线版</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <ellipse cx="12" cy="5" rx="8" ry="3"/>
+            <path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/>
+            <path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/>
+          </svg>
+        </div>
+        <div>
+          <h1>etcd 成员换机助手</h1>
+          <p class="subtitle">Kubernetes 控制面 · 旧成员逐台替换 · 纯离线规划与逐步确认</p>
+        </div>
+      </div>
+      <div class="health" id="health-box">
+        <span class="health-dot" id="health-dot"></span>
+        <span id="health-text">正在检查服务…</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+
+    <!-- ============ 第一步：录入配置 ============ -->
+    <section class="card" id="config-card">
+      <div class="card-head">
+        <div>
+          <h2><span class="step-no">1</span>录入机架、机器与换机目标</h2>
+          <p class="card-desc">新旧机器合计最多 <strong>8</strong> 台；每台新机指定一台旧成员。机位上限按机架设置，换机全程任何机架占用都不得超过上限。</p>
+        </div>
+        <div class="example-bar" id="example-bar">
+          <span class="example-label">载入示例：</span>
+        </div>
+      </div>
+
+      <div class="form-error" id="form-error" hidden></div>
+
+      <div class="grid-2">
+        <div class="subpanel">
+          <div class="subpanel-head">
+            <h3>机架与机位上限</h3>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-add-rack">＋ 添加机架</button>
+          </div>
+          <div class="table-wrap">
+            <table class="edit-table" id="rack-table">
+              <thead>
+                <tr><th style="width:46%">机架名称</th><th style="width:34%">机位上限</th><th style="width:20%">操作</th></tr>
+              </thead>
+              <tbody id="rack-rows"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="subpanel">
+          <div class="subpanel-head">
+            <h3>机器清单 <span class="count-pill" id="machine-count">0 / 8</span></h3>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-add-machine">＋ 添加机器</button>
+          </div>
+          <div class="table-wrap">
+            <table class="edit-table" id="machine-table">
+              <thead>
+                <tr>
+                  <th>名称</th><th>类型</th><th>机架</th><th>在线</th><th>换机目标（旧成员）</th><th>Peer 地址(可选)</th><th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="machine-rows"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="form-actions">
+        <button type="button" class="btn btn-primary btn-lg" id="btn-generate">生成换机方案</button>
+        <button type="button" class="btn btn-ghost" id="btn-clear">清空表单</button>
+        <span class="form-hint">生成后可在下方工作台逐步确认实际结果；失败或掉线会自动保留现状并重排。</span>
+      </div>
+    </section>
+
+    <!-- ============ 第二步：工作台 ============ -->
+    <section id="workbench" hidden>
+      <div class="workbench-head card">
+        <div>
+          <h2><span class="step-no">2</span>换机执行工作台</h2>
+          <p class="card-desc">
+            会话 <code id="session-id">—</code>
+            <span class="badge" id="session-status">—</span>
+            <span class="rev" id="session-rev"></span>
+          </p>
+        </div>
+        <div class="wb-actions">
+          <button type="button" class="btn btn-ghost" id="btn-replan">按当前实际状态重排</button>
+          <button type="button" class="btn btn-ghost" id="btn-back-form">返回修改配置</button>
+        </div>
+      </div>
+
+      <div class="alert alert-blocker" id="blockers-panel" hidden>
+        <h3>⛔ 无可行换机方案 —— 阻断原因</h3>
+        <div id="blockers-list"></div>
+        <p class="alert-foot">可在下方「成员在线状态」中上报恢复掉线成员后点击「按当前实际状态重排」；结构性机位/拓扑冲突请返回修改配置并新建方案。</p>
+      </div>
+
+      <div class="alert alert-complete" id="complete-banner" hidden>
+        <h3>✅ 全部换机步骤已确认完成</h3>
+        <p id="complete-text"></p>
+      </div>
+
+      <!-- 指标卡 -->
+      <div class="metric-grid">
+        <div class="metric-card">
+          <div class="metric-label">全体投票成员 V</div>
+          <div class="metric-value" id="metric-voters">–</div>
+          <div class="metric-sub">旧成员 + 已提升新机</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">当前在线投票</div>
+          <div class="metric-value" id="metric-online">–</div>
+          <div class="metric-sub" id="metric-online-sub">–</div>
+        </div>
+        <div class="metric-card metric-card-warn">
+          <div class="metric-label">多数门槛（严格过半）</div>
+          <div class="metric-value" id="metric-need">–</div>
+          <div class="metric-sub">在线票 ≥ ⌊V/2⌋+1</div>
+        </div>
+        <div class="metric-card" id="metric-worst-card">
+          <div class="metric-label">最坏机架故障后剩余在线票</div>
+          <div class="metric-value" id="metric-worst">–</div>
+          <div class="metric-sub" id="metric-worst-sub">–</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">机位占用峰值</div>
+          <div class="metric-value" id="metric-slots">–</div>
+          <div class="metric-sub" id="metric-slots-sub">–</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <!-- 机位占用 -->
+        <section class="card">
+          <div class="card-head compact">
+            <h3>机架机位占用</h3>
+            <span class="legend">
+              <i class="dot dot-old"></i>旧机
+              <i class="dot dot-learner"></i>Learner
+              <i class="dot dot-new-voter"></i>新机投票
+              <i class="dot dot-offline"></i>离线
+            </span>
+          </div>
+          <div id="occupancy-body" class="panel-body"></div>
+        </section>
+
+        <!-- 机架故障分析 -->
+        <section class="card">
+          <div class="card-head compact">
+            <h3>多数与最坏机架故障分析</h3>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table" id="rack-fault-table">
+              <thead>
+                <tr>
+                  <th>机架</th><th>投票(在线)</th><th>该机架故障后<br/>剩余在线票</th><th>是否过半</th>
+                </tr>
+              </thead>
+              <tbody id="rack-fault-body"></tbody>
+            </table>
+          </div>
+          <p class="table-note">判定口径：失去任一机架 = 该机架全部投票成员不可用；剩余在线票仍须 ≥ ⌊V/2⌋+1。</p>
+        </section>
+      </div>
+
+      <!-- 成员漂移上报 -->
+      <section class="card">
+        <div class="card-head compact">
+          <h3>成员实际在线状态（掉线 / 恢复上报）</h3>
+          <span class="card-desc inline">任何状态变化都会保留实际成员关系与占位，并自动重排余下步骤</span>
+        </div>
+        <div id="drift-list" class="drift-list"></div>
+      </section>
+
+      <!-- 计划步骤 -->
+      <section class="card">
+        <div class="card-head compact">
+          <h3>换机步骤路线（逐步确认实际结果）</h3>
+          <span class="plan-progress" id="plan-progress"></span>
+        </div>
+        <div id="warnings-panel" class="warnings-box" hidden></div>
+        <div id="plan-timeline" class="timeline"></div>
+      </section>
+
+      <!-- 已完成 / 失效归档 / 审计 -->
+      <section class="card">
+        <details class="archive-details" open>
+          <summary>已确认完成的步骤（<span id="completed-count">0</span>）</summary>
+          <div id="completed-list" class="completed-list"></div>
+        </details>
+        <details class="archive-details">
+          <summary>失效 / 被重排取代的步骤（<span id="archive-count">0</span>）—— 不可继续确认</summary>
+          <div id="archive-list" class="archive-list"></div>
+        </details>
+        <details class="archive-details">
+          <summary>审计日志（<span id="log-count">0</span>）</summary>
+          <div id="log-list" class="log-list"></div>
+        </details>
+      </section>
+    </section>
+
+    <footer class="footer">
+      <p>
+        本助手为<strong>离线规划工具</strong>：不连接 etcd、不执行变更；生成的 etcdctl 命令为 Runbook，由值班员在集群上执行后回到页面确认实际结果。
+        数据仅保存在服务进程内存中。启动方式：<code>docker compose up --build</code>（或 <code>python run.py</code>）。
+      </p>
+    </footer>
+  </main>
+
+  <div class="toast" id="toast" hidden></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
