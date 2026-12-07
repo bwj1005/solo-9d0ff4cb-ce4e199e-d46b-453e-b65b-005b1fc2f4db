@@ -52,6 +52,150 @@ async function api(path, options = {}) {
   return data;
 }
 
+/* ---------------- 操作回执（流式：先结果，后完整明细） ----------------
+ *
+ * 确认 / 事件 / 重排三个操作的响应是一份完整 JSON：
+ *   {"ok":…, "error"?,"receipt":{…}, …, "session":{…完整视图（可能很长）…}}
+ * 服务端先发送头部（处理结果 / 拒绝原因 / 处理后的当前步骤 / 计数），
+ * 再逐块发送归档明细。本模块用同一个请求分两段消费：
+ *   1) 头部到达 → 立即显示处理结果与处理后的当前步骤（拒绝则先给原因）；
+ *   2) 完整回执收齐 → 刷新整个工作台。
+ * receipt.op_seq 是服务端会话内单调递增的操作序号：迟到的旧回执
+ * （头部或明细）不得把页面切回旧路线。
+ */
+
+const SESSION_MARK = ',"session":';
+let receiptSessionId = null;   // 当前回执防护所属的会话
+let lastAppliedOpSeq = 0;      // 已应用到页面的最大服务端操作序号
+
+function resetOpGuard(sessionId) {
+  receiptSessionId = sessionId;
+  lastAppliedOpSeq = 0;
+}
+
+function shouldApplyReceipt(head) {
+  const r = head && head.receipt;
+  if (!r || r.session_id !== receiptSessionId) return false;
+  if (r.op_seq < lastAppliedOpSeq) return false; // 迟到的旧回执
+  lastAppliedOpSeq = r.op_seq;
+  return true;
+}
+
+async function apiOp(path, options = {}) {
+  /* 流式提交操作：头部到达即渲染回执横幅，完整正文收齐后刷新工作台。 */
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+  });
+  if (!res.body || !res.body.getReader) {
+    // 无流式读取能力的环境：退化为一次性读取完整 JSON
+    const data = await res.json().catch(() => null);
+    if (data) handleOpHead(data, res.status);
+    handleOpFull(data, res.status);
+    return { status: res.status, head: data, full: data };
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let head = null;
+  let headDone = false;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    text += decoder.decode(value, { stream: true });
+    if (!headDone) {
+      const idx = text.indexOf(SESSION_MARK);
+      if (idx !== -1) {
+        headDone = true;
+        try { head = JSON.parse(text.slice(0, idx) + "}"); } catch (_) { head = null; }
+        if (head) handleOpHead(head, res.status);
+      }
+    }
+  }
+  text += decoder.decode();
+  let full = null;
+  try { full = text ? JSON.parse(text) : null; } catch (_) { full = null; }
+  if (!headDone && full) handleOpHead(full, res.status); // 无 session 的小响应（如 404）
+  handleOpFull(full, res.status);
+  return { status: res.status, head, full };
+}
+
+function handleOpHead(head, httpStatus) {
+  if (!head) return;
+  if (!head.receipt) {
+    // 没有回执上下文的拒绝（如会话不存在）：直接给出原因
+    if (head.error) toast(head.error.message || `操作被拒绝（HTTP ${httpStatus}）`, "error");
+    return;
+  }
+  if (!shouldApplyReceipt(head)) return; // 迟到的旧回执头部，忽略
+  renderOpReceipt(head, null);
+  if (head.ok) {
+    toast(head.receipt.summary || "操作已入账", "success");
+  } else {
+    toast((head.error && head.error.message) || "操作被拒绝", "error");
+  }
+}
+
+function handleOpFull(full, httpStatus) {
+  if (!full) {
+    toast(`回执正文接收失败（HTTP ${httpStatus}），正在重新同步…`, "error");
+    resyncSession();
+    return;
+  }
+  if (full.receipt) {
+    if (!shouldApplyReceipt(full)) return; // 迟到的旧回执明细，不得切回旧路线
+    if (full.session) renderSession(full.session);
+    renderOpReceipt(full, full.session || null);
+  } else if (full.session) {
+    renderSession(full.session);
+  }
+}
+
+function renderOpReceipt(head, session) {
+  const r = head.receipt;
+  const box = document.getElementById("op-receipt");
+  if (!box) return;
+  box.hidden = false;
+  const ok = head.ok && r.accepted;
+  const err = head.error;
+  const cur = r.current_step;
+  const counts = r.counts || {};
+  const stateText = (STATUS_META[r.status] || {}).text || r.status;
+  const tail = session
+    ? `<span class="op-receipt-done">✓ 完整回执已收齐（归档明细 ${counts.archived_steps ?? "?"} 条）</span>`
+    : `<span class="op-receipt-streaming">完整回执接收中…（结果已入账，无需等待）</span>`;
+  box.className = `op-receipt ${ok ? "ok" : "rejected"}`;
+  box.innerHTML = `
+    <div class="op-receipt-head">
+      <span class="op-receipt-badge">${ok ? "✓ 已入账" : "✗ 已拒绝"}</span>
+      <span class="op-receipt-seq">回执 #${r.op_seq} · 规划 r${r.rev} · ${esc(stateText)}</span>
+      ${tail}
+    </div>
+    ${err ? `<div class="op-receipt-error">${esc(err.code)}：${esc(err.message)}</div>` : ""}
+    <div class="op-receipt-summary">${esc(r.summary || "")}</div>
+    ${cur
+      ? `<div class="op-receipt-current">处理后的当前步骤：<span class="kind-tag k-${esc(cur.kind)}">${kindLabel(cur.kind)}</span> ${esc(cur.title)}</div>`
+      : `<div class="op-receipt-current">处理后无待执行步骤。</div>`}
+    <div class="op-receipt-counts">完成 ${counts.completed_steps} · 待办 ${counts.pending_steps} · 归档 ${counts.archived_steps}（以本次操作处理完毕时为准）</div>
+  `;
+}
+
+async function resyncSession() {
+  /* 回执中断等异常时，用一次 GET 重新同步；仍受 op_seq 防护约束。 */
+  if (!currentSession) return;
+  try {
+    const data = await api(`/api/sessions/${currentSession.id}`);
+    const s = data && data.session;
+    if (!s) return;
+    const seq = s.op_seq || 0;
+    if (receiptSessionId !== s.id || seq >= lastAppliedOpSeq) {
+      receiptSessionId = s.id;
+      lastAppliedOpSeq = Math.max(lastAppliedOpSeq, seq);
+      renderSession(s);
+    }
+  } catch (_) { /* 保留现状 */ }
+}
+
 /* ---------------- 配置表单 ---------------- */
 
 const rackRows = () => Array.from(document.querySelectorAll("#rack-rows tr"));
@@ -555,6 +699,7 @@ function renderRecords(s) {
 
 function renderSession(s) {
   currentSession = s;
+  window.currentSession = s; // 供调试与自动化冒烟读取当前会话
   document.getElementById("workbench").hidden = false;
   renderMetrics(s);
   renderBlockers(s);
@@ -579,6 +724,9 @@ async function generatePlan() {
   btn.textContent = "正在规划…";
   try {
     const data = await api("/api/sessions", { method: "POST", body: JSON.stringify(cfg) });
+    resetOpGuard(data.session.id); // 新会话：回执序号防护从零开始
+    const receiptBox = document.getElementById("op-receipt");
+    if (receiptBox) receiptBox.hidden = true;
     renderSession(data.session);
     document.getElementById("workbench").scrollIntoView({ behavior: "smooth", block: "start" });
     if (data.session.status === "blocked") {
@@ -599,41 +747,34 @@ async function confirmStep(stepId, outcome) {
   const noteEl = document.getElementById("confirm-note");
   const detail = noteEl ? noteEl.value : "";
   try {
-    const data = await api(`/api/sessions/${currentSession.id}/confirm`, {
+    await apiOp(`/api/sessions/${currentSession.id}/confirm`, {
       method: "POST",
       body: JSON.stringify({ step_id: stepId, outcome, detail }),
     });
-    renderSession(data.session);
-    if (outcome === "success") toast("已记录确认，下一步已激活", "success");
-    else toast("已上报失败，系统保留实际状态并重排剩余步骤", "error");
   } catch (e) {
-    if (e.session) renderSession(e.session);
-    toast(e.message, "error");
+    toast(`确认请求异常：${e.message}，正在重新同步…`, "error");
+    resyncSession();
   }
 }
 
 async function reportEvent(machineId, type) {
   try {
-    const data = await api(`/api/sessions/${currentSession.id}/events`, {
+    await apiOp(`/api/sessions/${currentSession.id}/events`, {
       method: "POST",
       body: JSON.stringify({ machine_id: machineId, type }),
     });
-    renderSession(data.session);
-    toast(type === "member_offline" ? "已记录掉线并重新规划" : "已记录恢复在线并重新规划", "success");
   } catch (e) {
-    if (e.session) renderSession(e.session);
-    toast(e.message, "error");
+    toast(`事件上报异常：${e.message}，正在重新同步…`, "error");
+    resyncSession();
   }
 }
 
 async function replan() {
   try {
-    const data = await api(`/api/sessions/${currentSession.id}/replan`, { method: "POST" });
-    renderSession(data.session);
-    toast("已按当前实际状态重新规划", "success");
+    await apiOp(`/api/sessions/${currentSession.id}/replan`, { method: "POST" });
   } catch (e) {
-    if (e.session) renderSession(e.session);
-    toast(e.message, "error");
+    toast(`重排请求异常：${e.message}，正在重新同步…`, "error");
+    resyncSession();
   }
 }
 

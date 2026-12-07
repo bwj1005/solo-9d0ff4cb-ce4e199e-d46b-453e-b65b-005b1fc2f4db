@@ -9,13 +9,13 @@ PORT="${1:-${SELFTEST_PORT:-18000}}"
 BASE="http://127.0.0.1:${PORT}"
 
 echo "=================================================================="
-echo "[1/3] Python 单元 + Flask 接口测试 (pytest)"
+echo "[1/4] Python 单元 + Flask 接口测试 (pytest)"
 echo "=================================================================="
 python3 -m pytest tests/ -q
 
 echo
 echo "=================================================================="
-echo "[2/3] 启动临时服务 python run.py (${BASE})"
+echo "[2/4] 启动临时服务 python run.py (${BASE})"
 echo "=================================================================="
 PORT="$PORT" HOST=127.0.0.1 python3 run.py >"/tmp/etcd-assistant-selftest-${PORT}.log" 2>&1 &
 SRV_PID=$!
@@ -27,9 +27,15 @@ curl -sf --retry 30 --retry-connrefused --retry-delay 1 "${BASE}/api/health" >/d
 
 echo
 echo "=================================================================="
-echo "[3/3] HTTP 端到端冒烟 (scripts/http_smoke.py)"
+echo "[3/4] HTTP 端到端冒烟 (scripts/http_smoke.py)"
 echo "=================================================================="
 python3 scripts/http_smoke.py "${BASE}"
+
+echo
+echo "=================================================================="
+echo "[4/4] 流式回执冒烟：慢回执 + 交错操作 (scripts/stream_smoke.py)"
+echo "=================================================================="
+python3 scripts/stream_smoke.py "${BASE}"
 
 echo
 echo "SELFTEST ALL PASSED (port ${PORT})"

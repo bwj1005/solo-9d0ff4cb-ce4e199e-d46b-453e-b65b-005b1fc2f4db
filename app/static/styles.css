@@ -216,6 +216,32 @@ table.edit-table, table.data-table { width: 100%; border-collapse: collapse; fon
 }
 .warnings-box ul { margin: 6px 0 0; padding-left: 18px; }
 
+/* ---------- 操作回执横幅（头部先到先显，明细随后收齐） ---------- */
+.op-receipt {
+  border-radius: 10px; padding: 12px 16px; margin-bottom: 14px;
+  font-size: 13px; border: 1px solid var(--line-strong);
+}
+.op-receipt.ok { background: var(--green-soft); border-color: #86efac; color: #14532d; }
+.op-receipt.rejected { background: var(--red-soft); border-color: #fca5a5; color: #7f1d1d; }
+.op-receipt-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.op-receipt-badge { font-weight: 800; font-size: 13.5px; }
+.op-receipt-seq { color: inherit; opacity: .75; font-size: 12px; font-family: var(--mono); }
+.op-receipt-streaming { margin-left: auto; font-size: 12px; opacity: .8; }
+.op-receipt-streaming::before {
+  content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+  background: currentColor; margin-right: 6px; opacity: .6;
+  animation: op-receipt-blink 1s ease-in-out infinite;
+}
+.op-receipt-done { margin-left: auto; font-size: 12px; opacity: .8; }
+@keyframes op-receipt-blink { 0%, 100% { opacity: .2; } 50% { opacity: .8; } }
+.op-receipt-error {
+  margin-top: 8px; font-weight: 700; color: var(--red);
+  background: rgba(255, 255, 255, .55); border-radius: 7px; padding: 6px 10px;
+}
+.op-receipt-summary { margin-top: 8px; font-weight: 600; }
+.op-receipt-current { margin-top: 6px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.op-receipt-counts { margin-top: 6px; font-size: 12px; opacity: .75; font-variant-numeric: tabular-nums; }
+
 /* ---------- 指标卡 ---------- */
 .metric-grid {
   display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px;

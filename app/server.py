@@ -10,12 +10,13 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 import threading
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request
 
 from . import planner as P
 
@@ -136,6 +137,7 @@ def create_session(config_raw: Dict[str, Any]) -> Dict[str, Any]:
         "id": _new_session_id(),
         "created_at": _now(),
         "rev": 0,
+        "op_seq": 0,  # 每次确认/事件/重排处理时 +1，回执携带，用于客户端丢弃迟到回执
         "config": config,
         "state": P.initial_runtime(config),
         "completed": [],
@@ -155,10 +157,25 @@ def create_session(config_raw: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 视图序列化
+# 视图序列化：快照 + 物化 + 流式回执
 # ---------------------------------------------------------------------------
+#
+# 设计要点（对应「慢回执」优化）：
+#
+# * ``_snapshot_view`` 在 STORE_LOCK 内、本次操作处理完毕时调用，捕获一致的
+#   会话视图快照。``completed`` / ``archive`` 是只增列表（条目追加后不再修改），
+#   快照只记录「列表引用 + 长度」，流式输出时按下标读前 N 条——之后其他操作
+#   追加的条目不会混进本次回执，即回执中的状态、计数与归档明细都以本次操作
+#   处理完毕时为准。
+# * 快照的额外内存为 O(1)：机器 ≤8、机架 ≤8、当前路线 ≤16 步、日志 ≤100 条，
+#   这些有界部分在快照时算好；归档条数不设上限，但快照不复制它。
+# * ``_receipt_response`` 返回流式响应：头部（ok/error/receipt）作为第一块
+#   先行到达，完整 session 随后逐块发送；生成器在锁外消费，因此回执未发完时
+#   同一会话仍可处理新操作。整个响应仍是一份合法 JSON，原 API 客户端照常
+#   读取完整正文即可，字段与 ``session_view`` 一致（新增 receipt/op_seq）。
 
-def session_view(sess: Dict[str, Any]) -> Dict[str, Any]:
+def _snapshot_view(sess: Dict[str, Any]) -> Dict[str, Any]:
+    """在锁内捕获“本次操作处理完毕时”的会话视图快照（不复制归档列表）。"""
     config = sess["config"]
     state = sess["state"]
     metrics = P.analyze(config, state)
@@ -186,10 +203,14 @@ def session_view(sess: Dict[str, Any]) -> Dict[str, Any]:
         for i, step in enumerate(sess["steps"])
     ]
 
+    completed_len = len(sess["completed"])
+    archive_len = len(sess["archive"])
+
     return {
         "id": sess["id"],
         "created_at": sess["created_at"],
         "rev": sess["rev"],
+        "op_seq": sess.get("op_seq", 0),
         "status": sess["status"],  # running | blocked | completed
         "config": config,
         "machines": machines_view,
@@ -204,21 +225,155 @@ def session_view(sess: Dict[str, Any]) -> Dict[str, Any]:
         "rack_fault": metrics["rack_fault"],
         "occupancy": metrics["occupancy"],
         "steps": steps_view,
-        "completed_steps": sess["completed"],
-        "archive_steps": sess["archive"],
+        # 只增列表：记录引用与快照长度，流式输出时按下标读取，不做复制
+        "completed_ref": sess["completed"],
+        "completed_len": completed_len,
+        "archive_ref": sess["archive"],
+        "archive_len": archive_len,
         "log": list(reversed(sess["log"][-100:])),
-        "blockers": sess["blockers"],
-        "plan_order": sess.get("plan_order", []),
+        "blockers": list(sess["blockers"]),
+        "plan_order": list(sess.get("plan_order", [])),
         "plan_score": sess.get("plan_score"),
         "counts": {
             "total_machines": len(config["machines"]),
             "new_machines": sum(1 for m in config["machines"] if m["kind"] == "new"),
             "old_machines": sum(1 for m in config["machines"] if m["kind"] == "old"),
-            "completed_steps": len(sess["completed"]),
-            "pending_steps": len(sess["steps"]),
-            "archived_steps": len(sess["archive"]),
+            "completed_steps": completed_len,
+            "pending_steps": len(steps_view),
+            "archived_steps": archive_len,
         },
     }
+
+
+def _materialize_view(snap: Dict[str, Any]) -> Dict[str, Any]:
+    """把快照物化为普通 dict 视图（供一次性 JSON 序列化的接口使用）。"""
+    return {
+        "id": snap["id"],
+        "created_at": snap["created_at"],
+        "rev": snap["rev"],
+        "op_seq": snap["op_seq"],
+        "status": snap["status"],
+        "config": snap["config"],
+        "machines": snap["machines"],
+        "metrics": snap["metrics"],
+        "rack_fault": snap["rack_fault"],
+        "occupancy": snap["occupancy"],
+        "steps": snap["steps"],
+        "completed_steps": list(snap["completed_ref"][: snap["completed_len"]]),
+        "archive_steps": list(snap["archive_ref"][: snap["archive_len"]]),
+        "log": snap["log"],
+        "blockers": snap["blockers"],
+        "plan_order": snap["plan_order"],
+        "plan_score": snap["plan_score"],
+        "counts": snap["counts"],
+    }
+
+
+def session_view(sess: Dict[str, Any]) -> Dict[str, Any]:
+    return _materialize_view(_snapshot_view(sess))
+
+
+def _dump(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def _stream_list_json(lst: list, length: int) -> Iterator[str]:
+    """逐条序列化只增列表的前 ``length`` 条（快照长度），不复制列表。
+
+    调用期间其他线程可能继续向 ``lst`` 追加条目；按下标读取前 ``length``
+    条不受其影响，且每条序列化完成后即可释放，峰值内存不随列表长度增长。
+    """
+    for i in range(length):
+        yield ("," if i else "") + _dump(lst[i])
+
+
+def _stream_snapshot_json(snap: Dict[str, Any]) -> Iterator[str]:
+    """把快照视图按 JSON 逐块产出；归档/已完成逐条序列化。"""
+    yield '{"id":' + _dump(snap["id"])
+    yield ',"created_at":' + _dump(snap["created_at"])
+    yield ',"rev":' + _dump(snap["rev"])
+    yield ',"op_seq":' + _dump(snap["op_seq"])
+    yield ',"status":' + _dump(snap["status"])
+    yield ',"config":' + _dump(snap["config"])
+    yield ',"machines":' + _dump(snap["machines"])
+    yield ',"metrics":' + _dump(snap["metrics"])
+    yield ',"rack_fault":' + _dump(snap["rack_fault"])
+    yield ',"occupancy":' + _dump(snap["occupancy"])
+    yield ',"steps":' + _dump(snap["steps"])
+    yield ',"completed_steps":['
+    yield from _stream_list_json(snap["completed_ref"], snap["completed_len"])
+    yield '],"archive_steps":['
+    yield from _stream_list_json(snap["archive_ref"], snap["archive_len"])
+    yield '],"log":' + _dump(snap["log"])
+    yield ',"blockers":' + _dump(snap["blockers"])
+    yield ',"plan_order":' + _dump(snap["plan_order"])
+    yield ',"plan_score":' + _dump(snap["plan_score"])
+    yield ',"counts":' + _dump(snap["counts"])
+    yield "}"
+
+
+def _receipt_response(
+    snap: Dict[str, Any],
+    *,
+    ok: bool,
+    op: str,
+    accepted: bool,
+    summary: str,
+    http_status: int = 200,
+    error: Optional[Dict[str, str]] = None,
+    receipt_extra: Optional[Dict[str, Any]] = None,
+    head_extra: Optional[Dict[str, Any]] = None,
+) -> Response:
+    """构造流式回执响应：头部先到达，完整 session 视图随后。
+
+    响应体仍是一份完整 JSON::
+
+        {"ok":…, "error":{…}?, "receipt":{…}, …, "session":{…完整视图…}}
+
+    - 网页用同一个请求先读到头部（处理结果、拒绝原因、处理后的当前步骤、
+      状态与计数），无需等待冗长的归档明细传完；
+    - 原 API 客户端照常读取完整 JSON，字段与之前一致（新增 receipt/op_seq）；
+    - 生成器在锁外消费：回执未发完时，同一会话仍可处理新操作；
+    - 逐条序列化归档，生成回执的额外内存不随归档条数增长。
+    """
+    receipt: Dict[str, Any] = {
+        "op_seq": snap["op_seq"],
+        "op": op,
+        "accepted": accepted,
+        "session_id": snap["id"],
+        "rev": snap["rev"],
+        "status": snap["status"],
+        "counts": snap["counts"],
+        "current_step": snap["steps"][0] if snap["steps"] else None,
+        "summary": summary,
+        "generated_at": _now(),
+    }
+    if receipt_extra:
+        receipt.update(receipt_extra)
+
+    # 头部一次性组好作为第一块发出（体积小，与归档条数无关）
+    head = ["{" + '"ok":' + ("true" if ok else "false")]
+    if error is not None:
+        head.append(',"error":' + _dump(error))
+    head.append(',"receipt":' + _dump(receipt))
+    if head_extra:
+        for key, value in head_extra.items():
+            head.append("," + _dump(key) + ":" + _dump(value))
+    head.append(',"session":')
+    head_chunk = "".join(head)
+
+    def generate() -> Iterator[str]:
+        yield head_chunk
+        yield from _stream_snapshot_json(snap)
+        yield "}"
+
+    return Response(
+        generate(),
+        status=http_status,
+        content_type="application/json; charset=utf-8",
+        # 提示中间层不要缓冲，让头部尽快到达浏览器
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 def _error(code: str, message: str, http_status: int = 400,
@@ -338,40 +493,52 @@ def create_app() -> Flask:
             sess = STORE.get(sid)
             if sess is None:
                 return _error("SESSION_NOT_FOUND", f"会话不存在：{sid}", 404)
+            sess["op_seq"] = sess.get("op_seq", 0) + 1
+
+            def reject(code: str, message: str, http_status: int) -> Response:
+                # 拒绝也走流式回执：头部先给出原因，完整回执随后收齐
+                snap = _snapshot_view(sess)
+                return _receipt_response(
+                    snap,
+                    ok=False,
+                    op="confirm",
+                    accepted=False,
+                    summary=f"确认被拒绝（{code}）：{message}",
+                    http_status=http_status,
+                    error={"code": code, "message": message},
+                    receipt_extra={"step_id": step_id, "outcome": outcome},
+                )
 
             if sess["status"] == "blocked":
-                return _error(
+                return reject(
                     "SESSION_BLOCKED",
                     "当前无可行方案，所有步骤已暂停；请先处理阻断原因（如恢复掉线成员）后重新规划。",
                     409,
-                    sess,
                 )
 
             if not step_id or not isinstance(step_id, str):
-                return _error("MISSING_STEP_ID", "缺少 step_id", 400, sess)
+                return reject("MISSING_STEP_ID", "缺少 step_id", 400)
             if outcome not in ("success", "failed"):
-                return _error("INVALID_OUTCOME", "outcome 必须是 success 或 failed", 400, sess)
+                return reject("INVALID_OUTCOME", "outcome 必须是 success 或 failed", 400)
 
             if not sess["steps"]:
-                return _error("NO_ACTIVE_STEP", "当前没有待确认步骤（换机可能已完成）", 409, sess)
+                return reject("NO_ACTIVE_STEP", "当前没有待确认步骤（换机可能已完成）", 409)
 
             active = sess["steps"][0]
             step = next((s for s in sess["steps"] if s["id"] == step_id), None)
             if step is None:
-                return _error(
+                return reject(
                     "STEP_SUPERSEDED",
                     "该步骤 id 不属于当前路线图：它可能已失败失效或被重排取代，不能继续确认；"
                     "请以最新路线图中的当前步骤为准。",
                     409,
-                    sess,
                 )
             if step["id"] != active["id"]:
-                return _error(
+                return reject(
                     "STEP_NOT_ACTIVE",
                     f"只能按顺序确认当前步骤「{active['title']}」，"
                     f"不能提前确认「{step['title']}」。",
                     409,
-                    sess,
                 )
 
             if outcome == "success":
@@ -380,18 +547,17 @@ def create_app() -> Flask:
                 if step["kind"] in ("add_learner", "promote", "remove_old") and not pre_metrics["quorum_ok"]:
                     _archive_upcoming(sess, "superseded", "确认时检测到法定人数不足")
                     _rebuild(sess, "safety_gate_quorum")
-                    return _error(
+                    return reject(
                         "SAFETY_GATE",
                         "确认前安全门禁未通过（在线投票不足半数），已按实际状态重新规划。",
                         409,
-                        sess,
                     )
                 if step["kind"] == "add_learner":
                     block = P._capacity_check(sess["config"], sess["state"], step)
                     if block is not None:
                         _archive_upcoming(sess, "superseded", "确认时检测到机位上限冲突")
                         _rebuild(sess, "safety_gate_capacity")
-                        return _error("SAFETY_GATE", block["message"], 409, sess)
+                        return reject("SAFETY_GATE", block["message"], 409)
 
                 P.apply_action(sess["state"], step)
                 done_record = dict(step)
@@ -413,7 +579,19 @@ def create_app() -> Flask:
                 if not sess["steps"]:
                     sess["status"] = "completed"
                     _log(sess, {"type": "session_completed", "ts": _now()})
-                return jsonify({"ok": True, "session": session_view(sess)})
+                snap = _snapshot_view(sess)
+                if snap["steps"]:
+                    summary = f"已确认「{step['title']}」；处理后的当前步骤：「{snap['steps'][0]['title']}」。"
+                else:
+                    summary = f"已确认「{step['title']}」；全部换机步骤已完成。"
+                return _receipt_response(
+                    snap,
+                    ok=True,
+                    op="confirm",
+                    accepted=True,
+                    summary=summary,
+                    receipt_extra={"step_id": step_id, "outcome": outcome},
+                )
 
             # outcome == failed：该步骤的预期效果未达成，状态不变；
             # 失败步骤与后续步骤全部归档失效，基于实际状态重排剩余路线。
@@ -448,7 +626,21 @@ def create_app() -> Flask:
                 },
             )
             _rebuild(sess, reason=f"step_failed:{step['kind']}")
-            return jsonify({"ok": True, "session": session_view(sess)})
+            snap = _snapshot_view(sess)
+            if snap["steps"]:
+                tail = f"处理后的当前步骤：「{snap['steps'][0]['title']}」。"
+            elif snap["status"] == "blocked":
+                tail = "重排后无可行方案，请查看阻断原因。"
+            else:
+                tail = "已无待执行步骤。"
+            return _receipt_response(
+                snap,
+                ok=True,
+                op="confirm",
+                accepted=True,
+                summary=f"已记录「{step['title']}」失败，保留实际状态并重排剩余步骤。{tail}",
+                receipt_extra={"step_id": step_id, "outcome": outcome},
+            )
 
     # ---------- 成员状态漂移（掉线 / 恢复） ----------
     @app.post("/api/sessions/<sid>/events")
@@ -465,6 +657,7 @@ def create_app() -> Flask:
             sess = STORE.get(sid)
             if sess is None:
                 return _error("SESSION_NOT_FOUND", f"会话不存在：{sid}", 404)
+            sess["op_seq"] = sess.get("op_seq", 0) + 1
 
             machine = next((m for m in sess["config"]["machines"] if m["id"] == machine_id), None)
             if machine is None:
@@ -494,7 +687,27 @@ def create_app() -> Flask:
                 f"成员「{machine['name']}」上报{'掉线' if not target_online else '恢复在线'}，路线重排",
             )
             _rebuild(sess, reason=etype)
-            return jsonify({"ok": True, "session": session_view(sess), "changed": changed})
+            snap = _snapshot_view(sess)
+            drift = "掉线" if not target_online else "恢复在线"
+            if snap["steps"]:
+                tail = f"处理后的当前步骤：「{snap['steps'][0]['title']}」。"
+            elif snap["status"] == "blocked":
+                tail = "重排后无可行方案，请查看阻断原因。"
+            else:
+                tail = "已无待执行步骤。"
+            return _receipt_response(
+                snap,
+                ok=True,
+                op="event",
+                accepted=True,
+                summary=f"已记录成员「{machine['name']}」{drift}并按实际状态重排。{tail}",
+                receipt_extra={
+                    "machine_id": machine_id,
+                    "event_type": etype,
+                    "changed": changed,
+                },
+                head_extra={"changed": changed},  # 兼容原 API 客户端读取的顶层字段
+            )
 
     # ---------- 手动重新规划 ----------
     @app.post("/api/sessions/<sid>/replan")
@@ -503,9 +716,23 @@ def create_app() -> Flask:
             sess = STORE.get(sid)
             if sess is None:
                 return _error("SESSION_NOT_FOUND", f"会话不存在：{sid}", 404)
+            sess["op_seq"] = sess.get("op_seq", 0) + 1
             _archive_upcoming(sess, "superseded", "值班员手动触发重新规划")
             _rebuild(sess, reason="manual_replan")
-            return jsonify({"ok": True, "session": session_view(sess)})
+            snap = _snapshot_view(sess)
+            if snap["steps"]:
+                tail = f"处理后的当前步骤：「{snap['steps'][0]['title']}」。"
+            elif snap["status"] == "blocked":
+                tail = "重排后无可行方案，请查看阻断原因。"
+            else:
+                tail = "已无待执行步骤。"
+            return _receipt_response(
+                snap,
+                ok=True,
+                op="replan",
+                accepted=True,
+                summary=f"已按当前实际状态重新规划。{tail}",
+            )
 
     # ---------- 健康检查 / 错误处理 ----------
     @app.errorhandler(P.ConfigError)

@@ -22,12 +22,17 @@
 | 变更前在线投票须超过全体投票成员一半 | `planner.majority_need = V//2+1`、`_quorum_check` | 每个成员变更门禁（join/promote/remove 前）都校验 `2×online > V`，页面卡片与每步校验明细展示 |
 | 变更后即使再失去任一机架也须过半 | `planner._rack_fault_check`、`analyze` 机架行 | 每完成一台替换后对每个机架计算 `剩余在线票 = 在线总数 − 该机架在线票`，要求 `剩余 ≥ ⌊V/2⌋+1`；页面表格逐机架展示 |
 | 网页逐步确认实际结果 | `app/static/app.js` + `/confirm` | 路线图只有第 1 步可确认（`active`），支持「确认成功」与「上报失败 + 备注」；成功才推进并应用状态 |
+| 确认/事件/重排不必等冗长回执 | `server.py::_receipt_response` + `app.js::apiOp` | 三个变更接口返回**流式回执**：头部（处理结果/拒绝原因/处理后的当前步骤/计数）第一块先到，完整会话明细随后逐块发送；网页用同一个请求先显示结果，明细收齐后再整体刷新 |
+| 迟到的回执明细不得切回旧路线 | 会话级 `op_seq` + 前端 `shouldApplyReceipt` | 每次操作处理时 `op_seq` 递增并随回执返回；页面只应用序号更新的回执，旧回执的头部/明细一律丢弃 |
+| 回执未发完时同会话可处理新操作 | 快照在锁内、流式发送在锁外 | `_snapshot_view` 在 `STORE_LOCK` 内捕获「操作处理完毕时」的视图（归档只记引用+长度），生成器在锁外逐块序列化，不持锁、不阻塞后续操作 |
+| 回执内存不随归档条数增长 | `_stream_list_json` 逐条序列化 | 归档/已完成按快照长度逐条 `json.dumps` 后即释放，无整体缓冲；tracemalloc 实测 300→2400 条归档峰值不变 |
+| 原 API 客户端照常读取完整 JSON | 响应仍是一份合法 JSON | 正文结构 `{"ok","error"?,"receipt",…,"session"}`，`session` 字段与原先一致（新增 `receipt`/`op_seq`）；`events` 顶层 `changed` 保留 |
 | 显示机位占用、多数门槛、最坏机架故障剩余票 | 工作台 5 张指标卡 + 机架机位面板 + 机架故障表 | 实时渲染；最危险机架高亮，不达标红色 |
 | 追平失败/成员掉线时保留实际关系与占位并重排 | `/confirm outcome=failed`、`/events`、`_rebuild` | 状态以服务端 `session.state` 为准；失败/漂移后旧路线全部归档（`archive_steps`），按当前进度重新搜索；半完成单元的剩余尾链（如 catchup/promote/remove）保留并可被重排到其他单元之后 |
 | 失效步骤不可继续确认 | 步骤 id 每版重生成 + 服务端校验 | 确认非当前活动 id 返回 `409 STEP_NOT_ACTIVE / STEP_SUPERSEDED / SESSION_BLOCKED`；前端仅活动步有按钮 |
 | 无解时指出阻断原因 | `planner._aggregate_blockers` + 红色阻断面板 | 阻断码 `quorum`（多数不足）、`capacity`（机位冲突，含峰值数字）、`rack_fault`（机架集中，含故障后余量），每条带中文原因与建议 |
 | Docker Compose 启动 | `Dockerfile`、`docker-compose.yml` | `python:3.12-slim` + gunicorn 单 worker/多线程（会话在内存），带 healthcheck，宿主 8000 端口 |
-| 完工前复查与自测 | `tests/`、`scripts/` | 42 个 pytest 用例、22 项 HTTP 冒烟、30 项 jsdom UI 冒烟，全部通过（见第 7 节） |
+| 完工前复查与自测 | `tests/`、`scripts/` | 50 个 pytest 用例、22 项 HTTP 冒烟、17 项流式回执冒烟、18 项 jsdom UI 冒烟，全部通过（见第 7 节） |
 
 ---
 
@@ -49,16 +54,39 @@
 │   └── static/{styles.css,app.js}  # 原生 JS，无 CDN/构建，离线可用
 ├── tests/
 │   ├── test_planner.py       # 规划内核 26 个用例
-│   └── test_api.py           # Flask 测试客户端 16 个用例
+│   ├── test_api.py           # Flask 测试客户端 16 个用例
+│   └── test_streaming.py     # 流式回执 8 个用例（头部优先/快照一致/内存上界/慢回执交错）
 └── scripts/
     ├── http_smoke.py         # 对运行中服务的 22 项端到端 HTTP 冒烟（仅标准库）
-    └── selftest.sh           # 一键：pytest + 起服 + HTTP 冒烟
+    ├── stream_smoke.py       # 17 项流式回执冒烟：慢回执 + 交错操作（仅标准库）
+    └── selftest.sh           # 一键：pytest + 起服 + HTTP 冒烟 + 流式回执冒烟
 ```
 
 **分层**：`planner.py` 不依赖 Flask，输入规范化配置 + 实际运行状态，输出有序步骤与
 阻断原因，可独立测试；`server.py` 负责会话存储、步骤 id 生命周期、确认/事件状态机与
 JSON 序列化；前端只做采集与渲染，所有安全判定在服务端重新执行（前端展示的门禁
 结果来自规划响应，确认时服务端还有防御性复检）。
+
+### 流式回执（确认/事件/重排的响应优化）
+
+值班员确认一步后，不必再等一长串失效步骤（归档明细）传完才知道操作有没有入账：
+
+1. **处理与快照（锁内）**：操作生效后立即在 `STORE_LOCK` 内调用
+   `_snapshot_view` 捕获「本次操作处理完毕时」的会话视图。`completed`/`archive`
+   是只增列表，快照只记录（列表引用, 长度）；机器/机架/当前路线/日志等
+   有界部分直接算好。快照的额外内存为 O(1)，不随归档条数增长。
+2. **流式发送（锁外）**：`_receipt_response` 返回的响应仍是一份完整 JSON
+   `{"ok",…,"receipt":{…},"session":{…}}`，但分块发送——第一块是头部
+   （处理结果或拒绝原因、处理后的当前步骤、状态与计数、`op_seq`），随后
+   `session` 的归档明细逐条序列化逐块发出。生成器不持锁，因此**回执未发完时
+   同一会话仍可处理新操作**；每份回执的内容都以本次操作处理完毕时为准，
+   之后追加的归档不会混进来。
+3. **网页同一请求两段消费**（`app.js::apiOp`）：读到 `,"session":` 边界即解析
+   头部——回执横幅立刻显示「✓ 已入账 / ✗ 已拒绝（原因）+ 处理后的当前步骤」，
+   明细收齐后再整体刷新工作台。每份回执携带会话内单调递增的 `op_seq`，
+   页面只应用更新的回执：**迟到的旧回执明细不会把页面切回旧路线**。
+4. **兼容**：原 API 客户端照常读取完整 JSON（字段一致，新增 `receipt`/`op_seq`，
+   `events` 顶层 `changed` 保留）；无流式读取能力的前端环境自动退化为一次性读取。
 
 ### 核心状态模型
 
@@ -72,7 +100,8 @@ JSON 序列化；前端只做采集与渲染，所有安全判定在服务端重
 - `remove_old` 成功 → 旧机 `role=removed`（释放机位，V 回落）。
 
 会话内另存 `completed_steps`（已确认事实）、`steps`（当前路线图，第 0 个为活动步）、
-`archive_steps`（失败/被取代的失效步骤）、`log`（审计）、`attempts`（每阶段重试次数）。
+`archive_steps`（失败/被取代的失效步骤，只增）、`log`（审计）、`attempts`（每阶段重试
+次数）、`op_seq`（会话内单调递增的操作序号，每次确认/事件/重排 +1，随回执返回）。
 
 ### 搜索算法
 
@@ -117,11 +146,12 @@ python3 run.py                                     # 默认 0.0.0.0:8000，PORT 
 ### 自测
 
 ```bash
-bash scripts/selftest.sh              # pytest 42 用例 + 临时起服 + 22 项 HTTP 冒烟
+bash scripts/selftest.sh              # pytest 50 用例 + 临时起服 + 22 项 HTTP 冒烟 + 17 项流式回执冒烟
 # 或分步：
 python3 -m pytest tests/ -q
 python3 run.py &
 python3 scripts/http_smoke.py http://127.0.0.1:8000
+python3 scripts/stream_smoke.py http://127.0.0.1:8000   # 慢回执 + 交错操作
 ```
 
 > 本开发环境没有 Docker 守护进程，因此**未在本机实际构建镜像**；Compose YAML 与
@@ -142,13 +172,20 @@ python3 scripts/http_smoke.py http://127.0.0.1:8000
 | POST | `/api/plan/preview` | 无会话预览：body 为配置，返回 `feasible/steps/blockers/metrics` |
 | POST | `/api/sessions` | 创建交互会话（201）；配置非法 400 `INVALID_CONFIG`；**结构无解也返回 201**，会话 `status=blocked` + `blockers` |
 | GET | `/api/sessions/{id}` | 取完整会话视图（机器/机架/指标/步骤/归档/日志/阻断） |
-| POST | `/api/sessions/{id}/confirm` | 逐步确认：`{step_id, outcome:"success\|failed", detail?}`；成功推进，失败重排；非法顺序/失效 id/阻断态返回 409 并附带最新 `session` |
-| POST | `/api/sessions/{id}/events` | 状态漂移：`{type:"member_offline\|member_online", machine_id, detail?}`，更新在线状态并自动重排 |
-| POST | `/api/sessions/{id}/replan` | 手动按当前实际状态重排 |
+| POST | `/api/sessions/{id}/confirm` | 逐步确认：`{step_id, outcome:"success\|failed", detail?}`；成功推进，失败重排；非法顺序/失效 id/阻断态返回 409。**流式回执**：头部（结果/原因/当前步骤）先到，完整 `session` 随后 |
+| POST | `/api/sessions/{id}/events` | 状态漂移：`{type:"member_offline\|member_online", machine_id, detail?}`，更新在线状态并自动重排；流式回执，顶层 `changed` 保留 |
+| POST | `/api/sessions/{id}/replan` | 手动按当前实际状态重排；流式回执 |
 | GET | `/` | 单页工作台；`/static/app.js`、`/static/styles.css` |
 
-会话视图关键字段：`status`（`running|blocked|completed`）、`metrics`
-（`voters_total/voters_online/majority_need/quorum_ok/worst_rack`）、
+**流式回执**：上述三个变更接口的响应仍是一份完整 JSON
+`{"ok","error"?,"receipt":{…},"session":{…}}`，但分块发送——头部第一块即含
+`ok`/`error`（拒绝原因）与 `receipt`（`op_seq`、`accepted`、`status`、`counts`、
+`current_step`、`summary`），`session` 完整视图随后逐块到达。网页据此先显示处理
+结果；原客户端读取完整正文即可，字段与之前一致。`receipt.op_seq` 为会话内单调
+递增的操作序号，可用于丢弃迟到的旧回执。
+
+会话视图关键字段：`status`（`running|blocked|completed`）、`op_seq`、
+`metrics`（`voters_total/voters_online/majority_need/quorum_ok/worst_rack`）、
 `occupancy[]`（每机架 `used/capacity/free/ok/members`）、`rack_fault[]`
 （每机架 `votes_total/votes_online/remaining_after_loss/need/safe`）、
 `steps[]`（当前路线，首项 `status=active`）、`completed_steps[]`、
@@ -183,7 +220,9 @@ python3 scripts/http_smoke.py http://127.0.0.1:8000
 3. 对**当前高亮步骤**：在备注框记录实际观察（applied index、健康检查、输出摘要），
    点「✓ 确认实际结果成功」推进；若追平失败/命令失败，点「✗ 上报失败 / 结果不符」，
    该步骤与后续步骤立即进入归档（灰色/红色，不可再点），新路线出现带「第 N 次尝试」
-   的重试或重排步骤。
+   的重试或重排步骤。**每次操作后路线图上方的回执横幅会立即显示处理结果与处理后的
+   当前步骤**（拒绝则先显示原因），无需等待完整回执传完；横幅标注「完整回执接收中…
+   → 已收齐」，迟到的旧回执明细不会把页面切回旧路线。
 4. 任意时刻可在「成员实际在线状态」面板对成员「上报掉线 / 恢复在线」，系统保留
    现状并重排（例如某旧投票掉线后，会优先安排替换其所在机架的单元，先把离线旧票
    换成在线新票）。
@@ -206,37 +245,43 @@ python3 scripts/http_smoke.py http://127.0.0.1:8000
 
 ## 7. 实测结果（本次完工前实际执行）
 
-环境：Linux x86_64，Python 3.11.2（用户级隔离安装 Flask 3.1.3 / pytest 9.2.0 /
+环境：Linux x86_64，Python 3.11.2（隔离目录安装 Flask 3.1.3 / pytest 9.2.0 /
 gunicorn 27.0.1 / PyYAML），Node.js v22.23.4 + jsdom 24 做 UI 冒烟；本机**无
 docker 二进制与 daemon**。
 
 1. **单元 + 接口测试**：`python3 -m pytest tests/ -q` →
-   **`42 passed`**（覆盖 8 台上限/配对校验、四阶段链、多数严格过半数学、
-   机位阻断、多数阻断、机架集中阻断、掉线触发顺序重排、半完成单元保留尾链、
-   追平失败续跑、API 全流程、乱序/失效 id 409、失败重排、事件恢复、静态资源等）。
+   **`50 passed`**（规划内核 26 + API 16 + 流式回执 8：头部第一块到达且含
+   结果/当前步骤、完整 JSON 与 GET 视图逐字段一致、快照与后续归档追加隔离、
+   tracemalloc 实测 300→2400 条归档时回执峰值内存不增长、拒绝头部先给原因、
+   `op_seq` 单调、真实 socket 慢回执下同会话交错操作成功且各回执保持各自快照）。
 2. **真实 HTTP 端到端冒烟**：`python3 scripts/http_smoke.py` 对 `python run.py`
-   与对 gunicorn `app.server:app` 两种启动方式各跑一遍 →
-   **22 项检查全部 PASS**（含标准 12 步逐确认到 completed、追平失败→旧 id 409→
-   重试完成、机位阻断 409、多数阻断→两台恢复→完成）。
-3. **UI 脚本化冒烟（jsdom 加载真实服务首页与 app.js 并点击）**：
-   `/tmp/uitest/ui_smoke.mjs` → **30 项断言全部 PASS，页面无未捕获 JS 错误**，
-   覆盖表单自动示例、生成 12 时间线、指标卡数值、逐按钮确认到底、追平失败后
-   归档 11 条与重试标题、阻断面板与无确认按钮。
-4. **容器交付物校验**：`docker-compose.yml` YAML 解析通过且服务/端口/构建上下文
-   正确；`Dockerfile` 关键指令齐全；容器 CMD 的 gunicorn 入口本机实测可起服且
-   HTTP 冒烟通过。
+   与 gunicorn `app.server:app` 两种启动方式各跑一遍 → **22 项检查全部 PASS**
+   （原 API 客户端读取完整 JSON 的行为不变）。
+3. **流式回执冒烟**：`python3 scripts/stream_smoke.py` 对两种启动方式各跑一遍 →
+   **17 项检查全部 PASS**（100 次重排造 1200 条归档；慢回执只读头部即拿到
+   「完成 1 / 归档 1200 + 处理后当前步骤」；回执 1 未发完时同会话重排成功
+   （归档 1211）；收齐回执 1 仍为其处理完毕时的 1200 条归档与原路线；
+   拒绝 409 的原因随头部先到；事件回执保留顶层 `changed`）。
+4. **UI 脚本化冒烟（jsdom 加载真实服务首页与 app.js 并点击）** →
+   **18 项断言全部 PASS，页面无未捕获 JS 错误**：正常 12 步逐步确认（每步横幅
+   先「已入账」后「已收齐」）到完成横幅；闸门卡住的慢回执头部先显、明细未发完时
+   掉线事件照常处理；放行迟到的旧回执明细后页面仍停留在最新路线（`op_seq` 防护）；
+   失效步骤确认被拒绝时横幅先给 `STEP_SUPERSEDED` 原因。
+5. **首字节实测（curl，本机回环）**：2400 条归档的会话上确认一步，回执正文
+   约 4.3 MB——**头部（1.6 KB，含处理结果与当前步骤）2 ms 到达**，完整正文
+   203 ms 才传完；真实网络下差距会进一步放大。
+6. **容器交付物校验**：`docker-compose.yml` YAML 解析通过且服务/端口/构建上下文/
+   healthcheck 正确；`Dockerfile` 关键指令齐全；容器 CMD 的 gunicorn 入口本机
+   实测可起服且三套冒烟全部通过。
 
-**复查中发现并修复的问题**（均由上述自测拦截）：
+**本次改动复查中发现并修复的问题**（均由自测拦截）：
 
-- 前端 `roleChipClass` 按 `m.runtime.role` 读取机位摘要成员的角色，首屏渲染抛
-  `Cannot read properties of undefined (reading 'role')`——jsdom UI 冒烟定位，
-  已改为兼容 `m.role / m.runtime.role` 两种形态并复测通过；
-- 初版 `build_macro` 按初始静态进度逐阶段条件生成，未开始单元只产出 `add_learner`
-  一步——重构为「按当前进度定位起始阶段、生成完整剩余尾链」，失败续跑/重排语义
-  由此正确；
-- 服务端确认成功时误向 `apply_action` 多传 config 参数（TypeError）、失败归档
-  记录缺 `archived_status` 字段、测试中一处 f-string 引号问题——均由 pytest/冒烟修复；
-- 规划器机架裕度字段名 `majority_need`/`need` 不一致导致 KeyError——已修复并加断言。
+- 交错测试初次构造时沿用会话创建时的步骤 id，100 次重排后 id 已失效导致
+  误报 409——改为重排后重新读取当前活动步骤 id；
+- jsdom 中 `DOMContentLoaded` 在注入 app.js 前已触发、且 `window.eval` 独立
+  作用域读不到脚本内 `let` 绑定——UI 冒烟手动补发事件，并在 `renderSession`
+  中把当前会话挂到 `window.currentSession` 便于调试与自动化读取；
+- 确认失败分支遗留一处多余空行——已清理。
 
 ---
 
@@ -244,20 +289,25 @@ docker 二进制与 daemon**。
 
 1. **未实际 `docker compose build/up`**：当前执行环境没有安装 Docker/守护进程
    （也无 root）。镜像与 Compose 配置已做静态校验，且相同 gunicorn 入口已在本机
-   验证；在有 Docker 的环境执行 `docker compose up --build` 即可，预期无需改动。
+   验证（含流式回执）；在有 Docker 的环境执行 `docker compose up --build` 即可，
+   预期无需改动。
 2. **会话为进程内存态**：刻意采用 gunicorn 单 worker + 线程；容器重启或多副本
-   部署会丢失会话。如需持久化/多副本，可把 `STORE` 换成 Redis/SQLite 并把规划
-   无状态化（`planner.py` 本身已是纯函数，改动面很小）。
-3. **不真实执行 etcd 命令**：这是离线助手的定位（环境也不接触客户集群）；命令
+   部署会丢失会话。流式回执的快照机制依赖「归档/已完成列表只增、条目不再修改」
+   这一内存模型约定；若将来把 `STORE` 换成 Redis/SQLite，需要把快照改为
+   「按 rev/op_seq 取版本」或落库时复制。
+3. **回执分块依赖 WSGI 服务器逐块写出**：gunicorn（gthread）与 werkzeug 均已
+   实测逐块发送；若未来在前面加反向代理，需关闭响应缓冲（响应已带
+   `X-Accel-Buffering: no` 与 `Cache-Control: no-store` 提示）。
+4. **不真实执行 etcd 命令**：这是离线助手的定位（环境也不接触客户集群）；命令
    文本依据标准 `etcdctl member add --learner / promote / remove / member status`
    生成，Peer 地址取录入的可选地址或机器 id 占位，值班员需按实际端点替换
    `--endpoints` 与地址。
-4. **门禁模型的保守选择**：机架容错在**每台替换完成后**（旧机已移除）即要求满足；
+5. **门禁模型的保守选择**：机架容错在**每台替换完成后**（旧机已移除）即要求满足；
    `promote` 后、`remove` 前的新旧重叠期只给琥珀色提示而不阻断（经典 3 机架
    1:1 替换在重叠期 V=4、目标机架 2 票时瞬时不满足单机架容错，紧接着移除即恢复，
    强行阻断会使标准换法无解）。如需更严格的「重叠期也必须机架容错」策略，可在
    `plan_remaining` 的 promote 模拟后增加硬检查。
-5. **未做鉴权/审计落盘**：工具面向内网值班终端；如要跨网络暴露，建议在反向代理
+6. **未做鉴权/审计落盘**：工具面向内网值班终端；如要跨网络暴露，建议在反向代理
    加认证与 HTTPS，并为 `/api/sessions` 增加访问控制。
-6. 前端未做浏览器真机视觉回归（使用 jsdom 验证逻辑与渲染）；建议在目标浏览器
-   （Chrome/Edge）上按第 5 节流程人工走一遍并截图留档。
+7. 前端未做浏览器真机视觉回归（使用 jsdom 验证逻辑与渲染，含慢回执与交错操作
+   场景）；建议在目标浏览器（Chrome/Edge）上按第 5 节流程人工走一遍并截图留档。
